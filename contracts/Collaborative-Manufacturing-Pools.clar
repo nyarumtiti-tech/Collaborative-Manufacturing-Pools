@@ -16,6 +16,11 @@
 (define-constant err-past-date (err u108))
 (define-constant err-unauthorized (err u109))
 (define-constant err-pool-full (err u110))
+(define-constant max-reputation-score u1000)
+(define-constant reputation-per-booking u10)
+(define-constant reputation-per-contribution u5)
+(define-constant high-reputation-threshold u500)
+(define-constant discount-rate u10)
 
 ;; data vars
 (define-data-var pool-nonce uint u0)
@@ -91,6 +96,16 @@
         booked-by: principal,
         duration: uint,
         booking-id: uint
+    }
+)
+
+(define-map member-reputation
+    {pool-id: uint, member: principal}
+    {
+        score: uint,
+        bookings-completed: uint,
+        contributions-made: uint,
+        last-updated: uint
     }
 )
 
@@ -176,6 +191,8 @@
             voting-power: (+ (get voting-power member-info) amount)
         }))
         
+        (increase-reputation pool-id tx-sender reputation-per-contribution u0 u1)
+        
         (let 
             (
                 (new-amount (+ (get current-amount pool) amount))
@@ -196,14 +213,15 @@
             (pool (unwrap! (map-get? pools pool-id) err-not-found))
             (member-info (unwrap! (map-get? pool-members {pool-id: pool-id, member: tx-sender}) err-not-member))
             (booking-id (var-get booking-nonce))
-            (total-cost (* duration-hours (get cost-per-hour pool)))
+            (base-cost (* duration-hours (get cost-per-hour pool)))
+            (discounted-cost (calculate-discounted-cost pool-id tx-sender base-cost))
             (member-balance (default-to u0 (map-get? member-balances {pool-id: pool-id, member: tx-sender})))
             (existing-booking (map-get? time-slots {pool-id: pool-id, start-block: start-block}))
         )
         (asserts! (get active pool) err-pool-not-active)
         (asserts! (>= start-block stacks-block-height) err-past-date)
         (asserts! (> duration-hours u0) err-invalid-amount)
-        (asserts! (>= member-balance total-cost) err-insufficient-funds)
+        (asserts! (>= member-balance discounted-cost) err-insufficient-funds)
         (asserts! (is-none existing-booking) err-booking-conflict)
         
         (map-set machinery-bookings booking-id {
@@ -211,7 +229,7 @@
             member: tx-sender,
             start-block: start-block,
             duration-hours: duration-hours,
-            cost: total-cost,
+            cost: discounted-cost,
             confirmed: true,
             created-at: stacks-block-height
         })
@@ -222,7 +240,9 @@
             booking-id: booking-id
         })
         
-        (map-set member-balances {pool-id: pool-id, member: tx-sender} (- member-balance total-cost))
+        (map-set member-balances {pool-id: pool-id, member: tx-sender} (- member-balance discounted-cost))
+        
+        (increase-reputation pool-id tx-sender reputation-per-booking u1 u0)
         
         (var-set booking-nonce (+ booking-id u1))
         (ok booking-id)
@@ -526,4 +546,60 @@
         pool (get current-amount pool)
         u0
     )
+)
+
+(define-private (increase-reputation (pool-id uint) (member principal) (points uint) (bookings uint) (contributions uint))
+    (let 
+        (
+            (current-rep (default-to {score: u0, bookings-completed: u0, contributions-made: u0, last-updated: u0} 
+                         (map-get? member-reputation {pool-id: pool-id, member: member})))
+            (new-score (if (< (+ (get score current-rep) points) max-reputation-score)
+                          (+ (get score current-rep) points)
+                          max-reputation-score))
+        )
+        (map-set member-reputation {pool-id: pool-id, member: member} {
+            score: new-score,
+            bookings-completed: (+ (get bookings-completed current-rep) bookings),
+            contributions-made: (+ (get contributions-made current-rep) contributions),
+            last-updated: stacks-block-height
+        })
+        true
+    )
+)
+
+(define-read-only (get-member-reputation (pool-id uint) (member principal))
+    (default-to {score: u0, bookings-completed: u0, contributions-made: u0, last-updated: u0}
+                (map-get? member-reputation {pool-id: pool-id, member: member}))
+)
+
+(define-read-only (calculate-discounted-cost (pool-id uint) (member principal) (base-cost uint))
+    (let 
+        (
+            (reputation (get-member-reputation pool-id member))
+            (rep-score (get score reputation))
+        )
+        (if (>= rep-score high-reputation-threshold)
+            (- base-cost (/ (* base-cost discount-rate) u100))
+            base-cost)
+    )
+)
+
+(define-read-only (get-reputation-tier (pool-id uint) (member principal))
+    (let 
+        (
+            (reputation (get-member-reputation pool-id member))
+            (score (get score reputation))
+        )
+        (if (>= score u800)
+            "elite"
+            (if (>= score u500)
+                "high"
+                (if (>= score u200)
+                    "medium"
+                    "low")))
+    )
+)
+
+(define-read-only (is-high-reputation-member (pool-id uint) (member principal))
+    (>= (get score (get-member-reputation pool-id member)) high-reputation-threshold)
 )
